@@ -17,6 +17,7 @@ const TimeTable = require("./models/TimeTable");
 const TeacherAttendance = require("./models/TeacherAttendance");
 const Class = require("./models/Class");
 const Syllabus = require("./models/Syllabus");
+const PromotionRecord = require("./models/PromotionRecord");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
 const {
@@ -2459,6 +2460,264 @@ app.put("/api/students/:id", async (req, res) => {
     }
 
 });
+// ==========================================
+// PROMOTE / DEMOTE STUDENTS + YEAR SNAPSHOT
+// ==========================================
+
+function classSortRank(name) {
+    const s = String(name || "").trim().toLowerCase();
+    if (/^(play|pg|play\s*group|pre[-\s]*nursery)$/i.test(s)) return -3;
+    if (/^(nursery|nur)$/i.test(s)) return -2;
+    if (/^(l\.?k\.?g\.?|lower\s*kg)$/i.test(s)) return -1;
+    if (/^(u\.?k\.?g\.?|upper\s*kg|k\.?g\.?)$/i.test(s)) return 0;
+    const m = s.match(/(\d+)/);
+    if (m) return parseInt(m[1], 10);
+    return 999;
+}
+
+function sortClassNamesNaturally(names) {
+    return [...new Set(names.map(n => String(n || "").trim()).filter(Boolean))].sort((a, b) => {
+        const ra = classSortRank(a);
+        const rb = classSortRank(b);
+        if (ra !== rb) return ra - rb;
+        return a.localeCompare(b);
+    });
+}
+
+// Sirf usi class + pichhle promotion ke baad ka data (taaki 2nd/3rd saal me
+// purane saal ki attendance / marks / fees dobara na jud jaaye)
+async function buildStudentYearSnapshot(student, fromClass) {
+    const lastRecord = await PromotionRecord.findOne({ studentMongoId: student._id })
+        .sort({ promotedAt: -1 })
+        .lean();
+    const since = lastRecord ? new Date(lastRecord.promotedAt) : null;
+    const classRx = fromClass
+        ? new RegExp("^" + String(fromClass).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i")
+        : null;
+
+    const attFilter = { "students.studentId": student._id };
+    const markFilter = { studentMongoId: student._id };
+    const payFilter = { studentId: student.studentId };
+    if (classRx) {
+        attFilter.className = classRx;
+        markFilter.className = classRx;
+    }
+    if (since) {
+        attFilter.date = { $gte: since };
+        markFilter.updatedAt = { $gte: since };
+        payFilter.paymentDate = { $gte: since };
+    }
+
+    const [attDocs, markDocs, payDocs] = await Promise.all([
+        Attendance.find(attFilter).lean(),
+        ExamMarks.find(markFilter).sort({ createdAt: 1 }).lean(),
+        Payment.find(payFilter).sort({ paymentDate: 1 }).lean()
+    ]);
+
+    let present = 0;
+    let absent = 0;
+    let holiday = 0;
+    attDocs.forEach(doc => {
+        const entry = (doc.students || []).find(s => String(s.studentId) === String(student._id));
+        if (!entry) return;
+        if (entry.status === "Present") present++;
+        else if (entry.status === "Absent") absent++;
+        else if (entry.status === "Holiday") holiday++;
+    });
+    const counted = present + absent;
+    const attPct = counted > 0 ? Number(((present / counted) * 100).toFixed(2)) : 0;
+
+    const marksSummary = markDocs.map(m => {
+        const subjects = (m.subjects || []).map(sub => ({
+            subjectName: sub.subjectName,
+            maxMarks: Number(sub.maxMarks) || 0,
+            obtainedMarks: Number(sub.obtainedMarks) || 0,
+            status: sub.status || "PRESENT"
+        }));
+        const totalMax = subjects.reduce((acc, s) => acc + s.maxMarks, 0);
+        const totalObtained = subjects.reduce((acc, s) => acc + s.obtainedMarks, 0);
+        const pct = totalMax > 0 ? Number(((totalObtained / totalMax) * 100).toFixed(2)) : 0;
+        return {
+            exam: m.exam || "",
+            totalObtained,
+            totalMax,
+            percentage: pct,
+            subjects
+        };
+    });
+
+    const totalPaid = payDocs.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+    const monthsSet = new Set();
+    payDocs.forEach(p => {
+        if (Array.isArray(p.months) && p.months.length) {
+            p.months.forEach(mo => monthsSet.add(mo));
+        } else if (p.month) {
+            monthsSet.add(p.month);
+        }
+    });
+
+    return {
+        attendanceSummary: {
+            totalDays: present + absent + holiday,
+            present,
+            absent,
+            holiday,
+            percentage: attPct
+        },
+        marksSummary,
+        feeSummary: {
+            totalPaid,
+            paymentCount: payDocs.length,
+            monthsPaid: Array.from(monthsSet)
+        }
+    };
+}
+
+app.post("/api/students/promote", async (req, res) => {
+    try {
+        const { studentIds, direction = "promote", targetClass = "", newSession = "" } = req.body;
+        if (!Array.isArray(studentIds) || studentIds.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Please select at least one student."
+            });
+        }
+        if (direction !== "promote" && direction !== "demote") {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid action direction."
+            });
+        }
+
+        const classDocs = await Class.find().lean();
+        const students = await Student.find({ _id: { $in: studentIds } });
+        const allClassNames = sortClassNamesNaturally([
+            ...classDocs.map(c => c.name),
+            ...students.map(s => s.academic?.class).filter(c => c && c !== "Passed Out")
+        ]);
+
+        const records = [];
+        const skipped = [];
+
+        for (const student of students) {
+            const fromClass = String(student.academic?.class || "").trim();
+            let toClass = String(targetClass || "").trim();
+
+            if (!toClass) {
+                if (direction === "promote") {
+                    if (fromClass === "Passed Out") {
+                        skipped.push({ studentId: student.studentId, name: student.studentName, reason: "Already Passed Out" });
+                        continue;
+                    }
+                    const idx = allClassNames.findIndex(c => c.toLowerCase() === fromClass.toLowerCase());
+                    if (idx === -1) {
+                        skipped.push({ studentId: student.studentId, name: student.studentName, reason: `Unknown class "${fromClass}"` });
+                        continue;
+                    }
+                    toClass = idx === allClassNames.length - 1 ? "Passed Out" : allClassNames[idx + 1];
+                } else {
+                    if (fromClass === "Passed Out") {
+                        const prev = String(student.academic?.previousClass || "").trim();
+                        toClass = prev || (allClassNames[allClassNames.length - 1] || "");
+                    } else {
+                        const idx = allClassNames.findIndex(c => c.toLowerCase() === fromClass.toLowerCase());
+                        if (idx <= 0) {
+                            skipped.push({ studentId: student.studentId, name: student.studentName, reason: `Already at lowest class "${fromClass}"` });
+                            continue;
+                        }
+                        toClass = allClassNames[idx - 1];
+                    }
+                }
+            }
+
+            if (!toClass || toClass === fromClass) {
+                skipped.push({ studentId: student.studentId, name: student.studentName, reason: "No class change" });
+                continue;
+            }
+
+            const snapshot = await buildStudentYearSnapshot(student, fromClass);
+
+            const prevSession = student.academic?.session || "";
+            student.academic = student.academic || {};
+            student.academic.previousClass = fromClass;
+            student.academic.class = toClass;
+            if (newSession && String(newSession).trim()) {
+                student.academic.session = String(newSession).trim();
+            }
+            await student.save();
+
+            const record = await PromotionRecord.create({
+                studentMongoId: student._id,
+                studentId: student.studentId || "",
+                studentName: student.studentName || "",
+                admissionNumber: student.admissionNumber || "",
+                rollNumber: student.rollNumber || "",
+                fatherName: student.father?.name || "",
+                motherName: student.mother?.name || "",
+                phone: student.contact?.phone || student.father?.phone || "",
+                fromClass,
+                toClass,
+                action: direction,
+                session: prevSession,
+                ...snapshot,
+                promotedAt: new Date()
+            });
+
+            records.push(record);
+        }
+
+        res.json({
+            success: true,
+            action: direction,
+            updatedCount: records.length,
+            skippedCount: skipped.length,
+            records,
+            skipped,
+            message: `${records.length} student(s) ${direction === "promote" ? "promoted" : "demoted"} successfully.`
+        });
+    } catch (error) {
+        console.error("PROMOTE STUDENTS ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: "Failed to update student promotion."
+        });
+    }
+});
+
+app.get("/api/students/promotions", async (req, res) => {
+    try {
+        const { fromClass, toClass, action, session, search } = req.query;
+        const filter = {};
+        if (fromClass) filter.fromClass = fromClass;
+        if (toClass) filter.toClass = toClass;
+        if (action) filter.action = action;
+        if (session) filter.session = session;
+        if (search && String(search).trim()) {
+            const rx = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            filter.$or = [
+                { studentName: rx },
+                { studentId: rx },
+                { admissionNumber: rx },
+                { rollNumber: rx },
+                { fatherName: rx }
+            ];
+        }
+
+        const records = await PromotionRecord.find(filter).sort({ promotedAt: -1 }).lean();
+        res.json({
+            success: true,
+            count: records.length,
+            records
+        });
+    } catch (error) {
+        console.error("GET PROMOTIONS ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: "Failed to fetch promotion records."
+        });
+    }
+});
+
 // ==========================================
 // GET STUDENTS BY CLASS
 // ==========================================
