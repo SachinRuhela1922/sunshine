@@ -40,6 +40,13 @@ function createToken(payload) {
     return body + "." + sign(body);
 }
 
+// Chhota (kuch minute ka) token sirf file download link ke liye.
+// role "download" hai, isliye ye API par login token ki tarah nahi chalta.
+function createDownloadToken(payload, ttlMs = 5 * 60 * 1000) {
+    const body = b64url(JSON.stringify({ ...payload, role: "download", exp: Date.now() + ttlMs }));
+    return body + "." + sign(body);
+}
+
 function verifyToken(token) {
     if (typeof token !== "string") return null;
 
@@ -107,7 +114,8 @@ const TEACHER_RULES = [
 const STUDENT_RULES = [
     ["GET", /^\/api\/student\/exam-marks\/([^/]+)$/],
     ["GET", /^\/api\/student\/attendance\/([^/]+)$/],
-    ["GET", /^\/api\/payments\/student\/([^/]+)$/]
+    ["GET", /^\/api\/payments\/student\/([^/]+)$/],
+    ["POST", /^\/api\/payments\/student\/([^/]+)\/pdf-link$/]
 ];
 
 function matchRule(rules, method, path) {
@@ -306,6 +314,7 @@ function loginRateLimit({ windowMs = 15 * 60 * 1000, max = 10 } = {}) {
 
 module.exports = {
     createToken,
+    createDownloadToken,
     verifyToken,
     safeEqual,
     authMiddleware,

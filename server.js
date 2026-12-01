@@ -20,8 +20,11 @@ const Syllabus = require("./models/Syllabus");
 const PromotionRecord = require("./models/PromotionRecord");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
+const PDFDocument = require("pdfkit");
 const {
     createToken,
+    createDownloadToken,
+    verifyToken,
     safeEqual,
     authMiddleware,
     sanitizeBody,
@@ -2205,6 +2208,113 @@ app.delete("/api/extra-classes/:classId/students/:studentId", async (req, res) =
 });
 
 
+// ==========================================
+// FEE YEARS
+// Har promotion par student ka naya "fee saal" shuru hota hai.
+// Purane saal ki payments chhupti hain (year select karke dekh / PDF
+// download kar sakte hain), sirf bacha hua balance aage carry hota hai.
+// Ledger ek hi chain hai, isliye due ka hisaab kabhi nahi badalta.
+// ==========================================
+
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const utcDayKey = d => new Date(d).toISOString().slice(0, 10);
+const istDayKey = d => new Date(new Date(d).getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+
+// Payment date (din) promotion ke din ke baad -> naya saal.
+// Usi din ki payment: promotion ke baad entry hui ho to naya saal.
+function paymentIsAfterCut(payment, cut) {
+    const payDay = utcDayKey(payment.paymentDate || payment.createdAt || Date.now());
+    const cutDay = istDayKey(cut);
+    if (payDay !== cutDay) return payDay > cutDay;
+    return new Date(payment.createdAt || 0) >= new Date(cut);
+}
+
+function paymentLedgerDelta(p) {
+    const fees = p.additionalFees || {};
+    let extraTotal = 0;
+    PAYMENT_EXTRA_FEE_KEYS.forEach(key => {
+        extraTotal += Number(fees[key]) || 0;
+    });
+    extraTotal += Number(p.transactionId) || 0; // RTE fee (purana tareeka)
+    return { charge: (Number(p.monthlyFee) || 0) + extraTotal, paid: Number(p.amount) || 0 };
+}
+
+/**
+ * payments: date + _id order me sorted (lean objects).
+ * Har payment par `feeYear` set karta hai aur years ki list deta hai.
+ */
+async function buildStudentFeeYears(studentId, payments) {
+    const [student, records] = await Promise.all([
+        Student.findOne({ studentId }).select("academic").lean(),
+        PromotionRecord.find({ studentId }).sort({ promotedAt: 1 }).lean()
+    ]);
+
+    // Promote ke turant baad Demote = promotion "undo"
+    const cuts = [];
+    records.forEach(r => {
+        if (r.action === "demote") cuts.pop();
+        else cuts.push(r);
+    });
+
+    const years = [];
+    let start = null;
+    cuts.forEach((r, i) => {
+        years.push({
+            key: "y" + (i + 1),
+            className: r.fromClass || "",
+            session: r.session || "",
+            start,
+            end: r.promotedAt,
+            current: false
+        });
+        start = r.promotedAt;
+    });
+    years.push({
+        key: "current",
+        className: student?.academic?.class || "",
+        session: student?.academic?.session || "",
+        start,
+        end: null,
+        current: true
+    });
+
+    years.forEach(y => {
+        y.openingDue = 0;
+        y.closingDue = 0;
+        y.totalCharged = 0;
+        y.totalPaid = 0;
+        y.count = 0;
+    });
+
+    let running = 0;
+    let lastIdx = -1;
+    payments.forEach(p => {
+        let idx = 0;
+        while (idx < years.length - 1 && paymentIsAfterCut(p, years[idx].end)) idx++;
+        p.feeYear = years[idx].key;
+
+        // jin saalon me koi payment nahi, unka opening/closing = running
+        for (let k = lastIdx + 1; k <= idx; k++) {
+            years[k].openingDue = running;
+            years[k].closingDue = running;
+        }
+        lastIdx = Math.max(lastIdx, idx);
+
+        const { charge, paid } = paymentLedgerDelta(p);
+        running = Math.max(running + charge - paid, 0);
+        years[idx].totalCharged += charge;
+        years[idx].totalPaid += paid;
+        years[idx].count += 1;
+        years[idx].closingDue = running;
+    });
+    for (let k = lastIdx + 1; k < years.length; k++) {
+        years[k].openingDue = running;
+        years[k].closingDue = running;
+    }
+
+    return years;
+}
+
 app.get("/api/payments/student/:studentId", async (req, res) => {
 
     try {
@@ -2215,7 +2325,7 @@ app.get("/api/payments/student/:studentId", async (req, res) => {
             })
             .sort({
                 paymentDate: 1,
-                createdAt: 1
+                _id: 1
             })
             .lean();
 
@@ -2226,9 +2336,12 @@ app.get("/api/payments/student/:studentId", async (req, res) => {
             additionalFees: formatPaymentFees(payment.additionalFees)
         }));
 
+        const years = await buildStudentFeeYears(req.params.studentId, formattedPayments);
+
         res.json({
             success: true,
-            payments: formattedPayments
+            payments: formattedPayments,
+            years
         });
 
     } catch (error) {
@@ -2245,6 +2358,239 @@ app.get("/api/payments/student/:studentId", async (req, res) => {
 
     }
 
+});
+
+// ==========================================
+// YEAR-WISE FEE PDF (mobile app ke liye)
+// App pehle POST .../pdf-link se 5 minute ka link leta hai, phir
+// phone ke browser me /files/fee-pdf?t=... khol kar PDF download hoti hai.
+// ==========================================
+
+const FEE_PDF_LABELS = {
+    registrationFee: "Registration Fee",
+    conveyanceFee: "Ptm no attendance fee",
+    bookFee: "Book Fee",
+    stationaryFee: "Late Fine Fee",
+    examFee: "Exam Fee",
+    oneYearExamFee: "One Year Exam Fee",
+    redCrossFee: "Diary Fee",
+    scoutFee: "Old Balance",
+    tieBeltBalance: "Tie & Belt Balance",
+    idCardFee: "I-Card Fee",
+    shirtPantBalance: "Shirt/Pant Balance",
+    tieBalance: "Tie Balance",
+    beltBalance: "Belt Balance"
+};
+
+app.post("/api/payments/student/:studentId/pdf-link", async (req, res) => {
+    try {
+        const studentId = String(req.params.studentId || "");
+        const year = String(req.body?.year || "current").slice(0, 20);
+        const exists = await Student.exists({ studentId });
+        if (!exists) {
+            return res.status(404).json({ success: false, message: "Student not found." });
+        }
+        const token = createDownloadToken({ kind: "fee-pdf", studentId, year });
+        res.json({ success: true, path: "/files/fee-pdf?t=" + encodeURIComponent(token) });
+    } catch (error) {
+        console.error("FEE PDF LINK ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to create download link." });
+    }
+});
+
+app.get("/files/fee-pdf", async (req, res) => {
+    try {
+        const info = verifyToken(String(req.query.t || ""));
+        if (!info || info.role !== "download" || info.kind !== "fee-pdf") {
+            return res.status(401).send("This download link has expired. Please tap Download again in the app.");
+        }
+
+        const student = await Student.findOne({ studentId: info.studentId }).lean();
+        if (!student) return res.status(404).send("Student not found.");
+
+        const payments = (await Payment.find({ studentId: info.studentId }).sort({ paymentDate: 1, _id: 1 }).lean())
+            .map(p => ({ ...p, additionalFees: formatPaymentFees(p.additionalFees) }));
+        const years = await buildStudentFeeYears(info.studentId, payments);
+        const year = years.find(y => y.key === info.year) || years[years.length - 1];
+
+        // running balance poore ledger par, phir sirf us saal ki rows
+        let running = 0;
+        const rows = [];
+        payments.forEach(p => {
+            const { charge, paid } = paymentLedgerDelta(p);
+            const before = running;
+            running = Math.max(running + charge - paid, 0);
+            if (p.feeYear !== year.key) return;
+            const fees = p.additionalFees || {};
+            const extras = Object.keys(FEE_PDF_LABELS)
+                .filter(k => (Number(fees[k]) || 0) > 0)
+                .map(k => `${FEE_PDF_LABELS[k]}: Rs ${Number(fees[k])}`);
+            if ((Number(p.transactionId) || 0) > 0) extras.push(`RTE Exam Fee: Rs ${Number(p.transactionId)}`);
+            rows.push({ p, before, after: running, charge, paid, extras });
+        });
+
+        const rs = v => "Rs " + (Number(v) || 0).toLocaleString("en-IN");
+        const d2 = n => String(n).padStart(2, "0");
+        const fmt = v => {
+            if (!v) return "-";
+            const d = new Date(new Date(v).getTime() + IST_OFFSET_MS);
+            return `${d2(d.getUTCDate())}/${d2(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
+        };
+        const yearTitle = [year.className ? `Class ${String(year.className).replace(/^class\s*/i, "")}` : "", year.session]
+            .filter(Boolean).join(" ") + (year.current ? " (Current Year)" : "");
+
+        const fileName = `Fee_Record_${(student.studentName || "Student").replace(/[^\w]+/g, "_")}_${student.studentId}_${(year.current ? "Current" : (year.className || year.key) + "_" + (year.session || "")).replace(/[^\w-]+/g, "_")}.pdf`;
+
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+
+        const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 30, bufferPages: true });
+        doc.pipe(res);
+
+        const W = doc.page.width;
+        const H = doc.page.height;
+        const mx = 30;
+        const RED = "#c82828";
+        const DARK = "#1e1e1e";
+        const MUTED = "#82828f";
+        const GREEN = "#2b7a3a";
+
+        doc.fillColor(RED).font("Helvetica-Bold").fontSize(20).text("SUN SHINE JUNIOR HIGH SCHOOL", mx, 26, { width: W - mx * 2, align: "center" });
+        doc.fillColor(DARK).font("Helvetica").fontSize(9)
+            .text("20 Futa Road, Mohaila Garhi Nai Aabadi Pilkhuwa Hapur, Uttar Pradesh-245304", { width: W - mx * 2, align: "center" })
+            .text("Mobile No. - +91 87917-64372 | 93895-17220  |  sunshinejuniorhighschool.com", { width: W - mx * 2, align: "center" });
+        doc.moveDown(0.6).font("Helvetica-Bold").fontSize(13)
+            .text(`YEARLY FEE RECORD - ${yearTitle.toUpperCase()}`, { width: W - mx * 2, align: "center" });
+        let y = doc.y + 4;
+        doc.moveTo(mx, y).lineTo(W - mx, y).lineWidth(1).strokeColor(RED).stroke();
+
+        // student details
+        y += 10;
+        const details = [
+            ["Student Name", student.studentName || "-"],
+            ["Student ID", student.studentId || "-"],
+            ["Class (this year)", year.className || student.academic?.class || "-"],
+            ["Session", year.session || "-"],
+            ["Roll No", student.rollNumber || "-"],
+            ["Admission No", student.admissionNumber || "-"],
+            ["Father's Name", student.father?.name || "-"],
+            ["Transactions", String(rows.length)]
+        ];
+        const colW = (W - mx * 2) / 4;
+        details.forEach((item, i) => {
+            const cx = mx + (i % 4) * colW;
+            const cy = y + Math.floor(i / 4) * 26;
+            doc.font("Helvetica").fontSize(7.5).fillColor(MUTED).text(item[0].toUpperCase(), cx, cy, { width: colW - 8 });
+            doc.font("Helvetica-Bold").fontSize(10).fillColor(DARK).text(String(item[1]), cx, cy + 10, { width: colW - 8, lineBreak: false, ellipsis: true });
+        });
+        y += 58;
+
+        // summary boxes
+        const totalCharged = rows.reduce((s, r) => s + r.charge, 0);
+        const totalPaid = rows.reduce((s, r) => s + r.paid, 0);
+        const boxes = [
+            ["Previous Year Balance", rs(year.openingDue), year.openingDue > 0 ? RED : DARK],
+            ["Total Charged", rs(totalCharged), DARK],
+            ["Total Paid", rs(totalPaid), GREEN],
+            ["Balance Due", rs(year.closingDue), year.closingDue > 0 ? RED : GREEN]
+        ];
+        const gap = 10;
+        const bw = (W - mx * 2 - gap * 3) / 4;
+        boxes.forEach((b, i) => {
+            const bx = mx + i * (bw + gap);
+            doc.roundedRect(bx, y, bw, 40, 6).lineWidth(0.6).fillAndStroke("#fcf9f4", "#d2d2dc");
+            doc.font("Helvetica").fontSize(7.5).fillColor(MUTED).text(b[0].toUpperCase(), bx + 10, y + 8);
+            doc.font("Helvetica-Bold").fontSize(14).fillColor(b[2]).text(b[1], bx + 10, y + 20);
+        });
+        y += 56;
+
+        // table
+        const cols = [
+            { h: "#", w: 22, a: "center" },
+            { h: "Date", w: 58 },
+            { h: "Month(s)", w: 90 },
+            { h: "Prev. Balance", w: 64, a: "right" },
+            { h: "Monthly Fee", w: 60, a: "right" },
+            { h: "Extra Fees (itemised)", w: 190 },
+            { h: "Total Charge", w: 62, a: "right" },
+            { h: "Paid", w: 58, a: "right" },
+            { h: "Balance", w: 58, a: "right" },
+            { h: "Mode", w: 50 }
+        ];
+        const scale = (W - mx * 2) / cols.reduce((s, c) => s + c.w, 0);
+        let cx = mx;
+        cols.forEach(c => { c.w *= scale; c.x = cx; cx += c.w; });
+
+        const header = () => {
+            doc.rect(mx, y, W - mx * 2, 18).fill(RED);
+            doc.font("Helvetica-Bold").fontSize(8).fillColor("#ffffff");
+            cols.forEach(c => doc.text(c.h, c.x + 3, y + 5, { width: c.w - 6, align: c.a || "left", lineBreak: false }));
+            y += 18;
+        };
+        const bottom = H - 40;
+        header();
+
+        if (!rows.length) {
+            doc.font("Helvetica-Oblique").fontSize(10).fillColor(MUTED)
+                .text("No transactions in this year yet.", mx, y + 10, { width: W - mx * 2, align: "center" });
+            y += 30;
+        }
+
+        rows.forEach((r, i) => {
+            const extraText = r.extras.length ? r.extras.join(", ") : "-";
+            doc.font("Helvetica").fontSize(8);
+            const monthsText = r.p.month || (r.p.months || []).join(" + ") || "-";
+            const rowH = Math.max(
+                doc.heightOfString(extraText, { width: cols[5].w - 6 }),
+                doc.heightOfString(monthsText, { width: cols[2].w - 6 }),
+                10
+            ) + 8;
+            if (y + rowH > bottom) {
+                doc.addPage({ size: "A4", layout: "landscape", margin: 30 });
+                y = 30;
+                header();
+            }
+            if (i % 2 === 0) doc.rect(mx, y, W - mx * 2, rowH).fill("#faf6f0");
+            const cells = [
+                String(i + 1), fmt(r.p.paymentDate), monthsText, rs(r.before), rs(r.p.monthlyFee),
+                extraText, rs(r.charge), rs(r.paid), rs(r.after), r.p.paymentMode || "Cash"
+            ];
+            cells.forEach((t, k) => {
+                const c = cols[k];
+                const color = k === 7 ? GREEN : k === 8 ? (r.after > 0 ? RED : GREEN) : DARK;
+                doc.font(k === 7 || k === 8 ? "Helvetica-Bold" : "Helvetica").fontSize(8).fillColor(color)
+                    .text(t, c.x + 3, y + 4, { width: c.w - 6, align: c.a || "left" });
+            });
+            y += rowH;
+        });
+
+        if (y + 24 > bottom) {
+            doc.addPage({ size: "A4", layout: "landscape", margin: 30 });
+            y = 30;
+        }
+        doc.moveTo(mx, y).lineTo(W - mx, y).lineWidth(0.8).strokeColor(DARK).stroke();
+        y += 6;
+        doc.font("Helvetica-Bold").fontSize(9).fillColor(DARK).text("TOTAL", cols[5].x + 3, y);
+        doc.text(rs(totalCharged), cols[6].x + 3, y, { width: cols[6].w - 6, align: "right" });
+        doc.fillColor(GREEN).text(rs(totalPaid), cols[7].x + 3, y, { width: cols[7].w - 6, align: "right" });
+        doc.fillColor(year.closingDue > 0 ? RED : GREEN).text(rs(year.closingDue), cols[8].x + 3, y, { width: cols[8].w - 6, align: "right" });
+
+        const generatedOn = fmt(new Date());
+        const range = doc.bufferedPageRange();
+        for (let i = range.start; i < range.start + range.count; i++) {
+            doc.switchToPage(i);
+            doc.page.margins.bottom = 0;
+            doc.font("Helvetica").fontSize(7.5).fillColor(MUTED)
+                .text(`System-generated fee record - ${student.studentName} (${student.studentId}) - Generated on ${generatedOn}`, mx, H - 22, { lineBreak: false });
+            doc.text(`Page ${i - range.start + 1} of ${range.count}`, W - mx - 80, H - 22, { width: 80, align: "right", lineBreak: false });
+        }
+
+        doc.end();
+    } catch (error) {
+        console.error("FEE PDF ERROR:", error);
+        if (!res.headersSent) res.status(500).send("Unable to generate fee PDF.");
+        else res.end();
+    }
 });
 
 // ==========================================
