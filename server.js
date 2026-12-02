@@ -6351,68 +6351,196 @@ async function paperUpdatedBy(req) {
     return "";
 }
 
-// Class ki CSV: har student ek row, har exam+subject ek column (Yes / No / -)
-async function buildPaperSubmitCsv(className, exam) {
-    const filter = { className };
-    if (exam && exam !== "All") filter.exam = exam;
+// Paper Submit PDF: har class (aur "All" me har exam) ka alag table.
+// Har student ek row, har subject ek column (Yes / No / -).
+function sortClassNames(list) {
+    return [...new Set(list.map(c => String(c || "").trim()).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+// className "All" ho to: diye gaye classes (teacher ki assigned) warna saari classes
+async function resolvePaperClasses(className, classesParam) {
+    if (className !== "All") return [className];
+    const given = (Array.isArray(classesParam) ? classesParam : String(classesParam || "").split(","))
+        .map(c => String(c).trim()).filter(Boolean).slice(0, 100);
+    if (given.length) return sortClassNames(given);
+    const all = await Class.find().select("name").lean();
+    return sortClassNames(all.map(c => c.name));
+}
+
+async function sendPaperSubmitPdf(res, classNames, exam) {
+    const subFilter = { className: { $in: classNames } };
+    if (exam && exam !== "All") subFilter.exam = exam;
 
     const [students, submissions] = await Promise.all([
-        Student.find({ "academic.class": className }).lean(),
-        PaperSubmission.find(filter).lean()
+        Student.find({ "academic.class": { $in: classNames } })
+            .select("studentName rollNumber studentId father.name academic.class").lean(),
+        PaperSubmission.find(subFilter).lean()
     ]);
-
-    students.sort((a, b) =>
-        (Number(a.rollNumber) || 9999) - (Number(b.rollNumber) || 9999) ||
-        String(a.studentName || "").localeCompare(String(b.studentName || ""))
-    );
     sortPaperSubmissions(submissions);
 
-    const statusMaps = submissions.map(s => {
-        const map = {};
-        (s.records || []).forEach(r => { map[String(r.studentMongoId)] = r.status; });
-        return map;
+    const byRoll = (a, b) =>
+        (Number(a.rollNumber) || 9999) - (Number(b.rollNumber) || 9999) ||
+        String(a.studentName || "").localeCompare(String(b.studentName || ""));
+
+    // sections: class -> exam -> subjects
+    const sections = [];
+    classNames.forEach(cls => {
+        const clsStudents = students.filter(s => String(s.academic?.class || "").trim() === cls).sort(byRoll);
+        const clsSubs = submissions.filter(s => s.className === cls);
+        const exams = [...new Set(clsSubs.map(s => s.exam))];
+        exams.forEach(ex => sections.push({ cls, exam: ex, students: clsStudents, subs: clsSubs.filter(s => s.exam === ex) }));
     });
-
-    const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const lines = [];
-
-    lines.push([
-        "S.No", "Roll No", "Student ID", "Student Name", "Father Name",
-        ...submissions.map(s => `${s.exam} - ${s.subject}${s.date ? ` (${isoToDMY(s.date)})` : ""}`),
-        "Total Submitted", "Total Not Submitted"
-    ].map(esc).join(","));
-
-    students.forEach((st, i) => {
-        let yes = 0;
-        let no = 0;
-        const cells = statusMaps.map(map => {
-            const status = map[String(st._id)];
-            if (status === "YES") { yes++; return "Yes"; }
-            if (status === "NO") { no++; return "No"; }
-            return "-";
-        });
-        lines.push([
-            i + 1,
-            st.rollNumber || "",
-            st.studentId || "",
-            st.studentName || "",
-            st.father?.name || "",
-            ...cells,
-            yes,
-            no
-        ].map(esc).join(","));
-    });
-
-    // Neeche har subject ka total (sirf abhi class me jo students hain)
-    const ids = new Set(students.map(s => String(s._id)));
-    const count = (map, value) => Object.entries(map).filter(([id, v]) => ids.has(id) && v === value).length;
-    lines.push(["", "", "", "Total Submitted (Yes)", "", ...statusMaps.map(m => count(m, "YES")), "", ""].map(esc).join(","));
-    lines.push(["", "", "", "Total Not Submitted (No)", "", ...statusMaps.map(m => count(m, "NO")), "", ""].map(esc).join(","));
 
     const safe = v => String(v).replace(/[^a-z0-9]+/gi, "_").replace(/^_|_$/g, "");
-    const fileName = `Paper_Submit_${safe(className)}_${safe(exam && exam !== "All" ? exam : "All_Exams")}.csv`;
+    const clsLabel = classNames.length === 1 ? classNames[0] : "All_Classes";
+    const fileName = `Paper_Submit_${safe(clsLabel)}_${safe(exam && exam !== "All" ? exam : "All_Exams")}.pdf`;
 
-    return { csv: "﻿" + lines.join("\n") + "\n", fileName };
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+
+    const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 30, bufferPages: true });
+    doc.pipe(res);
+
+    const W = doc.page.width;
+    const H = doc.page.height;
+    const mx = 30;
+    const RED = "#c82828";
+    const DARK = "#1e1e1e";
+    const MUTED = "#82828f";
+    const GREEN = "#2b7a3a";
+    const bottom = H - 40;
+    const classTitle = c => /^\d+$/.test(c) ? `Class ${c}` : c;
+
+    let first = true;
+    const newPage = () => {
+        if (!first) doc.addPage({ size: "A4", layout: "landscape", margin: 30 });
+        first = false;
+    };
+
+    const schoolHeader = (title, sub) => {
+        doc.fillColor(RED).font("Helvetica-Bold").fontSize(18).text("SUN SHINE JUNIOR HIGH SCHOOL", mx, 24, { width: W - mx * 2, align: "center" });
+        doc.fillColor(DARK).font("Helvetica").fontSize(8.5)
+            .text("20 Futa Road, Mohaila Garhi Nai Aabadi Pilkhuwa Hapur, Uttar Pradesh-245304", { width: W - mx * 2, align: "center" });
+        doc.moveDown(0.5).font("Helvetica-Bold").fontSize(13).text(title, { width: W - mx * 2, align: "center" });
+        if (sub) doc.font("Helvetica").fontSize(9).fillColor(MUTED).text(sub, { width: W - mx * 2, align: "center" });
+        const y = doc.y + 4;
+        doc.moveTo(mx, y).lineTo(W - mx, y).lineWidth(1).strokeColor(RED).stroke();
+        return y + 10;
+    };
+
+    if (!sections.length) {
+        newPage();
+        const y = schoolHeader("PAPER SUBMIT REPORT", `${classNames.length === 1 ? classTitle(classNames[0]) : "All Classes"} · ${exam && exam !== "All" ? exam : "All Exams"}`);
+        doc.font("Helvetica-Oblique").fontSize(11).fillColor(MUTED)
+            .text("No paper submit record found.", mx, y + 30, { width: W - mx * 2, align: "center" });
+    }
+
+    const MAX_SUBJECTS = 9; // isse zyada ho to table do hisso me
+    sections.forEach(sec => {
+        const ids = new Set(sec.students.map(s => String(s._id)));
+        const maps = sec.subs.map(s => {
+            const m = {};
+            (s.records || []).forEach(r => { m[String(r.studentMongoId)] = r.status; });
+            return m;
+        });
+
+        const parts = Math.ceil(sec.subs.length / MAX_SUBJECTS);
+        const per = Math.ceil(sec.subs.length / parts);
+        for (let start = 0; start < sec.subs.length; start += per) {
+            const subs = sec.subs.slice(start, start + per);
+            const subMaps = maps.slice(start, start + per);
+            const part = parts > 1 ? ` (Part ${start / per + 1} of ${parts})` : "";
+
+            newPage();
+            let y = schoolHeader(
+                `PAPER SUBMIT REPORT - ${classTitle(sec.cls).toUpperCase()} - ${sec.exam.toUpperCase()}${part}`,
+                `Students: ${sec.students.length}  ·  Subjects: ${sec.subs.length}  ·  Yes = copy submitted, No = not submitted, - = not marked`
+            );
+
+            const cols = [
+                { h: "#", w: 22, a: "center" },
+                { h: "Roll", w: 30, a: "center" },
+                { h: "Student Name", w: 120 },
+                { h: "Father Name", w: 105 },
+                ...subs.map(s => ({ h: s.subject + (s.date ? `\n${isoToDMY(s.date)}` : ""), w: 55, a: "center", sub: true })),
+                { h: "Total Yes", w: 40, a: "center" },
+                { h: "Total No", w: 40, a: "center" }
+            ];
+            const total = cols.reduce((s, c) => s + c.w, 0);
+            const scale = Math.min((W - mx * 2) / total, 1.6);
+            let cx = mx;
+            cols.forEach(c => { c.w *= scale; c.x = cx; cx += c.w; });
+            const tableW = cx - mx;
+
+            doc.font("Helvetica-Bold").fontSize(7.5);
+            const headH = Math.max(...cols.map(c => doc.heightOfString(c.h, { width: c.w - 4, align: "center" }))) + 8;
+            const header = () => {
+                doc.rect(mx, y, tableW, headH).fill(RED);
+                doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#ffffff");
+                cols.forEach(c => doc.text(c.h, c.x + 2, y + 4, { width: c.w - 4, align: c.a || "left" }));
+                y += headH;
+            };
+            header();
+
+            const rowH = 16;
+            const drawRow = (cells, opts = {}) => {
+                if (y + rowH > bottom) {
+                    doc.addPage({ size: "A4", layout: "landscape", margin: 30 });
+                    y = 30;
+                    header();
+                }
+                if (opts.bg) doc.rect(mx, y, tableW, rowH).fill(opts.bg);
+                cells.forEach((t, k) => {
+                    const c = cols[k];
+                    let color = DARK;
+                    let font = opts.bold ? "Helvetica-Bold" : "Helvetica";
+                    if (c.sub && !opts.bold) {
+                        if (t === "Yes") { color = GREEN; font = "Helvetica-Bold"; }
+                        else if (t === "No") { color = RED; font = "Helvetica-Bold"; }
+                        else color = MUTED;
+                    }
+                    doc.font(font).fontSize(8).fillColor(color)
+                        .text(String(t), c.x + 3, y + 4.5, { width: c.w - 6, align: c.a || "left", lineBreak: false, ellipsis: true });
+                });
+                doc.moveTo(mx, y + rowH).lineTo(mx + tableW, y + rowH).lineWidth(0.4).strokeColor("#e2d8cc").stroke();
+                y += rowH;
+            };
+
+            if (!sec.students.length) {
+                doc.font("Helvetica-Oblique").fontSize(10).fillColor(MUTED)
+                    .text("No students in this class.", mx, y + 10, { width: tableW, align: "center" });
+                continue;
+            }
+
+            sec.students.forEach((st, i) => {
+                let yes = 0, no = 0;
+                const cells = subMaps.map(m => {
+                    const v = m[String(st._id)];
+                    if (v === "YES") { yes++; return "Yes"; }
+                    if (v === "NO") { no++; return "No"; }
+                    return "-";
+                });
+                drawRow([i + 1, st.rollNumber || "-", st.studentName || "-", st.father?.name || "-", ...cells, yes, no],
+                    { bg: i % 2 === 0 ? "#faf6f0" : null });
+            });
+
+            const count = (m, v) => Object.entries(m).filter(([id, s]) => ids.has(id) && s === v).length;
+            drawRow(["", "", "Total Submitted (Yes)", "", ...subMaps.map(m => count(m, "YES")), "", ""], { bold: true, bg: "#e8f5ec" });
+            drawRow(["", "", "Total Not Submitted (No)", "", ...subMaps.map(m => count(m, "NO")), "", ""], { bold: true, bg: "#fdecea" });
+        }
+    });
+
+    // page numbers
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+        doc.switchToPage(range.start + i);
+        doc.page.margins.bottom = 0;
+        doc.font("Helvetica").fontSize(7.5).fillColor(MUTED)
+            .text(`Page ${i + 1} of ${range.count}  ·  Generated ${isoToDMY(new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10))}`,
+                mx, H - 26, { width: W - mx * 2, align: "center", lineBreak: false });
+    }
+    doc.end();
 }
 
 // GET: ek class + exam ke saare subjects (+ admit card schedule, subject/date suggest karne ke liye)
@@ -6524,7 +6652,7 @@ app.delete("/api/paper-submit/:id", async (req, res) => {
     }
 });
 
-// CSV download (website: fetch + token)
+// PDF download (website: fetch + token). className "All" = saari classes ek PDF me
 app.get("/api/paper-submit/download", async (req, res) => {
     try {
         const className = String(req.query.className || "").trim();
@@ -6532,17 +6660,16 @@ app.get("/api/paper-submit/download", async (req, res) => {
         if (!className) {
             return res.status(400).json({ success: false, message: "Class is required" });
         }
-        const { csv, fileName } = await buildPaperSubmitCsv(className, exam);
-        res.setHeader("Content-Type", "text/csv; charset=utf-8");
-        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
-        res.send(csv);
+        const classNames = await resolvePaperClasses(className, req.query.classes);
+        await sendPaperSubmitPdf(res, classNames, exam);
     } catch (error) {
         console.error("PAPER SUBMIT DOWNLOAD ERROR:", error);
-        res.status(500).json({ success: false, message: "Unable to download." });
+        if (!res.headersSent) res.status(500).json({ success: false, message: "Unable to download." });
+        else res.end();
     }
 });
 
-// Mobile app: chhota link jo phone ke browser me khul ke CSV download kare
+// Mobile app: chhota link jo phone ke browser me khul ke PDF download kare
 app.post("/api/paper-submit/download-link", async (req, res) => {
     try {
         const className = String(req.body.className || "").trim().slice(0, 60);
@@ -6550,7 +6677,10 @@ app.post("/api/paper-submit/download-link", async (req, res) => {
         if (!className) {
             return res.status(400).json({ success: false, message: "Class is required" });
         }
-        const token = createDownloadToken({ kind: "paper-submit", className, exam });
+        const classes = Array.isArray(req.body.classes)
+            ? req.body.classes.map(c => String(c).trim().slice(0, 60)).filter(Boolean).slice(0, 100)
+            : [];
+        const token = createDownloadToken({ kind: "paper-submit", className, exam, classes });
         res.json({ success: true, path: "/files/paper-submit?t=" + encodeURIComponent(token) });
     } catch (error) {
         console.error("PAPER SUBMIT LINK ERROR:", error);
@@ -6564,13 +6694,12 @@ app.get("/files/paper-submit", async (req, res) => {
         if (!info || info.role !== "download" || info.kind !== "paper-submit") {
             return res.status(401).send("This download link has expired. Please tap Download again in the app.");
         }
-        const { csv, fileName } = await buildPaperSubmitCsv(info.className, info.exam);
-        res.setHeader("Content-Type", "text/csv; charset=utf-8");
-        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
-        res.send(csv);
+        const classNames = await resolvePaperClasses(info.className, info.classes);
+        await sendPaperSubmitPdf(res, classNames, info.exam);
     } catch (error) {
         console.error("PAPER SUBMIT FILE ERROR:", error);
-        res.status(500).send("Unable to download.");
+        if (!res.headersSent) res.status(500).send("Unable to download.");
+        else res.end();
     }
 });
 
