@@ -107,7 +107,12 @@ const TEACHER_RULES = [
     ["GET", /^\/api\/notices$/],
     ["GET", /^\/api\/classes$/],
     ["GET", /^\/api\/timetable$/],
-    ["GET", /^\/api\/timetable\/[^/]+$/]
+    ["GET", /^\/api\/timetable\/[^/]+$/],
+    // Paper Submit (paper-submit.html) — delete sirf admin
+    ["GET", /^\/api\/paper-submit$/],
+    ["POST", /^\/api\/paper-submit$/],
+    ["GET", /^\/api\/paper-submit\/download$/],
+    ["POST", /^\/api\/paper-submit\/download-link$/]
 ];
 
 // Student sirf apni studentId (STDxxxx) wale records dekh sakta hai

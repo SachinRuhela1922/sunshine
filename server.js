@@ -18,6 +18,7 @@ const TeacherAttendance = require("./models/TeacherAttendance");
 const Class = require("./models/Class");
 const Syllabus = require("./models/Syllabus");
 const PromotionRecord = require("./models/PromotionRecord");
+const PaperSubmission = require("./models/PaperSubmission");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
 const PDFDocument = require("pdfkit");
@@ -6312,6 +6313,266 @@ app.get(
 
     }
 );
+
+
+// ==========================================
+// PAPER SUBMIT (exam copy submit hui ya nahi)
+// class + exam (Unit 1 / Half Yearly ...) + subject -> har student YES / NO
+// ==========================================
+
+const PAPER_EXAMS = ["Unit 1", "Unit 2", "Half Yearly", "Unit 3", "Unit 4", "Annual"];
+const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function paperExamOrder(exam) {
+    const i = PAPER_EXAMS.indexOf(exam);
+    return i === -1 ? PAPER_EXAMS.length : i;
+}
+
+function isoToDMY(iso) {
+    if (!ISO_DATE_REGEX.test(String(iso || ""))) return String(iso || "");
+    const [y, m, d] = iso.split("-");
+    return `${d}/${m}/${y}`;
+}
+
+function sortPaperSubmissions(list) {
+    return list.sort((a, b) =>
+        paperExamOrder(a.exam) - paperExamOrder(b.exam) ||
+        String(a.date || "").localeCompare(String(b.date || "")) ||
+        a.subject.localeCompare(b.subject)
+    );
+}
+
+async function paperUpdatedBy(req) {
+    if (req.user?.role === "admin") return "Admin";
+    if (req.user?.role === "teacher") {
+        const t = await Teacher.findById(req.user.id).select("name").lean().catch(() => null);
+        return (t && t.name) || "Teacher";
+    }
+    return "";
+}
+
+// Class ki CSV: har student ek row, har exam+subject ek column (Yes / No / -)
+async function buildPaperSubmitCsv(className, exam) {
+    const filter = { className };
+    if (exam && exam !== "All") filter.exam = exam;
+
+    const [students, submissions] = await Promise.all([
+        Student.find({ "academic.class": className }).lean(),
+        PaperSubmission.find(filter).lean()
+    ]);
+
+    students.sort((a, b) =>
+        (Number(a.rollNumber) || 9999) - (Number(b.rollNumber) || 9999) ||
+        String(a.studentName || "").localeCompare(String(b.studentName || ""))
+    );
+    sortPaperSubmissions(submissions);
+
+    const statusMaps = submissions.map(s => {
+        const map = {};
+        (s.records || []).forEach(r => { map[String(r.studentMongoId)] = r.status; });
+        return map;
+    });
+
+    const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const lines = [];
+
+    lines.push([
+        "S.No", "Roll No", "Student ID", "Student Name", "Father Name",
+        ...submissions.map(s => `${s.exam} - ${s.subject}${s.date ? ` (${isoToDMY(s.date)})` : ""}`),
+        "Total Submitted", "Total Not Submitted"
+    ].map(esc).join(","));
+
+    students.forEach((st, i) => {
+        let yes = 0;
+        let no = 0;
+        const cells = statusMaps.map(map => {
+            const status = map[String(st._id)];
+            if (status === "YES") { yes++; return "Yes"; }
+            if (status === "NO") { no++; return "No"; }
+            return "-";
+        });
+        lines.push([
+            i + 1,
+            st.rollNumber || "",
+            st.studentId || "",
+            st.studentName || "",
+            st.father?.name || "",
+            ...cells,
+            yes,
+            no
+        ].map(esc).join(","));
+    });
+
+    // Neeche har subject ka total (sirf abhi class me jo students hain)
+    const ids = new Set(students.map(s => String(s._id)));
+    const count = (map, value) => Object.entries(map).filter(([id, v]) => ids.has(id) && v === value).length;
+    lines.push(["", "", "", "Total Submitted (Yes)", "", ...statusMaps.map(m => count(m, "YES")), "", ""].map(esc).join(","));
+    lines.push(["", "", "", "Total Not Submitted (No)", "", ...statusMaps.map(m => count(m, "NO")), "", ""].map(esc).join(","));
+
+    const safe = v => String(v).replace(/[^a-z0-9]+/gi, "_").replace(/^_|_$/g, "");
+    const fileName = `Paper_Submit_${safe(className)}_${safe(exam && exam !== "All" ? exam : "All_Exams")}.csv`;
+
+    return { csv: "﻿" + lines.join("\n") + "\n", fileName };
+}
+
+// GET: ek class + exam ke saare subjects (+ admit card schedule, subject/date suggest karne ke liye)
+app.get("/api/paper-submit", async (req, res) => {
+    try {
+        const exam = String(req.query.exam || "").trim();
+        const className = String(req.query.className || "").trim();
+
+        if (!className) {
+            return res.status(400).json({ success: false, message: "Class is required" });
+        }
+
+        const filter = { className };
+        if (exam && exam !== "All") filter.exam = exam;
+
+        const [submissions, admitCard] = await Promise.all([
+            PaperSubmission.find(filter).lean(),
+            exam && exam !== "All" ? AdmitCard.findOne({ exam, className }).lean() : null
+        ]);
+
+        sortPaperSubmissions(submissions);
+
+        const schedule = (admitCard?.subjects || [])
+            .filter(s => s.subject && !/holiday/i.test(s.subject))
+            .map(s => ({ subject: s.subject, date: s.date || "" }));
+
+        res.json({ success: true, submissions, schedule });
+
+    } catch (error) {
+        console.error("PAPER SUBMIT FETCH ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to load paper submit data." });
+    }
+});
+
+// POST: ek subject save / update (exam + class + subject same ho to update)
+app.post("/api/paper-submit", async (req, res) => {
+    try {
+        const exam = String(req.body.exam || "").trim();
+        const className = String(req.body.className || "").trim();
+        const subject = String(req.body.subject || "").trim();
+        const date = String(req.body.date || "").trim();
+        const originalSubject = String(req.body.originalSubject || "").trim();
+        const records = Array.isArray(req.body.records) ? req.body.records : [];
+
+        if (!exam || !className || !subject) {
+            return res.status(400).json({ success: false, message: "Exam, class and subject are required" });
+        }
+
+        if (subject.length > 60) {
+            return res.status(400).json({ success: false, message: "Subject name is too long" });
+        }
+
+        if (date && !ISO_DATE_REGEX.test(date)) {
+            return res.status(400).json({ success: false, message: "Invalid date" });
+        }
+
+        const cleanRecords = [];
+        const seen = new Set();
+        for (const r of records) {
+            const id = String(r?.studentMongoId || "");
+            const status = String(r?.status || "").toUpperCase();
+            if (!mongoose.Types.ObjectId.isValid(id) || seen.has(id)) continue;
+            if (status !== "YES" && status !== "NO") continue;
+            seen.add(id);
+            cleanRecords.push({ studentMongoId: id, status });
+        }
+
+        // Subject ka naam badla ho to naya naam pehle se na ho
+        if (originalSubject && originalSubject !== subject) {
+            const clash = await PaperSubmission.exists({ exam, className, subject });
+            if (clash) {
+                return res.status(409).json({ success: false, message: `${subject} already exists for ${exam}` });
+            }
+        }
+
+        const updatedBy = await paperUpdatedBy(req);
+
+        const doc = await PaperSubmission.findOneAndUpdate(
+            { exam, className, subject: originalSubject || subject },
+            { exam, className, subject, date, records: cleanRecords, updatedBy },
+            { new: true, upsert: true, runValidators: true }
+        );
+
+        res.json({ success: true, message: "Paper submit saved", data: doc });
+
+    } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(409).json({ success: false, message: "This subject already exists for this exam" });
+        }
+        console.error("PAPER SUBMIT SAVE ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to save paper submit." });
+    }
+});
+
+// DELETE: sirf admin (teacher rules me nahi hai)
+app.delete("/api/paper-submit/:id", async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ success: false, message: "Invalid id" });
+        }
+        const doc = await PaperSubmission.findByIdAndDelete(req.params.id);
+        if (!doc) {
+            return res.status(404).json({ success: false, message: "Record not found" });
+        }
+        res.json({ success: true, message: "Subject deleted" });
+    } catch (error) {
+        console.error("PAPER SUBMIT DELETE ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to delete." });
+    }
+});
+
+// CSV download (website: fetch + token)
+app.get("/api/paper-submit/download", async (req, res) => {
+    try {
+        const className = String(req.query.className || "").trim();
+        const exam = String(req.query.exam || "All").trim();
+        if (!className) {
+            return res.status(400).json({ success: false, message: "Class is required" });
+        }
+        const { csv, fileName } = await buildPaperSubmitCsv(className, exam);
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+        res.send(csv);
+    } catch (error) {
+        console.error("PAPER SUBMIT DOWNLOAD ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to download." });
+    }
+});
+
+// Mobile app: chhota link jo phone ke browser me khul ke CSV download kare
+app.post("/api/paper-submit/download-link", async (req, res) => {
+    try {
+        const className = String(req.body.className || "").trim().slice(0, 60);
+        const exam = String(req.body.exam || "All").trim().slice(0, 40);
+        if (!className) {
+            return res.status(400).json({ success: false, message: "Class is required" });
+        }
+        const token = createDownloadToken({ kind: "paper-submit", className, exam });
+        res.json({ success: true, path: "/files/paper-submit?t=" + encodeURIComponent(token) });
+    } catch (error) {
+        console.error("PAPER SUBMIT LINK ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to create download link." });
+    }
+});
+
+app.get("/files/paper-submit", async (req, res) => {
+    try {
+        const info = verifyToken(String(req.query.t || ""));
+        if (!info || info.role !== "download" || info.kind !== "paper-submit") {
+            return res.status(401).send("This download link has expired. Please tap Download again in the app.");
+        }
+        const { csv, fileName } = await buildPaperSubmitCsv(info.className, info.exam);
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+        res.send(csv);
+    } catch (error) {
+        console.error("PAPER SUBMIT FILE ERROR:", error);
+        res.status(500).send("Unable to download.");
+    }
+});
 
 
 // Test route
