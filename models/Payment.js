@@ -118,6 +118,12 @@ const paymentSchema = new mongoose.Schema(
                 default: 0
             },
 
+            // NEW: One Year Old Balance (pichhle saal ka bakaya)
+            oneYearOldBalance: {
+                type: Number,
+                default: 0
+            },
+
             // NEW: Tie + Belt ab ek hi balance me
             tieBeltBalance: {
                 type: Number,
