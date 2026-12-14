@@ -22,6 +22,7 @@ const PaperSubmission = require("./models/PaperSubmission");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
 const PDFDocument = require("pdfkit");
+const { writeDateSheetPdf, EXAMS: DATE_SHEET_EXAMS } = require("./utils/dateSheetPdf");
 const {
     createToken,
     createDownloadToken,
@@ -6702,6 +6703,85 @@ app.get("/files/paper-submit", async (req, res) => {
         console.error("PAPER SUBMIT FILE ERROR:", error);
         if (!res.headersSent) res.status(500).send("Unable to download.");
         else res.end();
+    }
+});
+
+
+// ==========================================
+// DATE SHEET PDF (har class ka ek page, saare exams)
+// Sirf admin (TEACHER_RULES me nahi hai)
+// ==========================================
+
+// className "All" = jin classes ki date sheet bani hai wo saari
+async function loadDateSheets(className) {
+    const filter = { exam: { $in: DATE_SHEET_EXAMS } };
+    if (className !== "All") filter.className = className;
+    const cards = await AdmitCard.find(filter).lean();
+    return sortClassNamesNaturally(cards.map(c => c.className)).map(name => ({
+        className: name,
+        cards: cards.filter(c => String(c.className).trim() === name)
+    }));
+}
+
+async function sendDateSheetPdf(res, className) {
+    const classes = await loadDateSheets(className);
+    if (!classes.length) {
+        return res.status(404).json({ success: false, message: "Date sheet not created yet" });
+    }
+    const label = className === "All" ? "All_Classes" : className.replace(/[^a-z0-9]+/gi, "_");
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="Date_Sheet_${label}.pdf"`);
+    writeDateSheetPdf(res, classes);
+}
+
+function dateSheetError(res, error) {
+    console.error("DATE SHEET ERROR:", error);
+    if (!res.headersSent) res.status(500).json({ success: false, message: "Unable to download date sheet." });
+    else res.end();
+}
+
+// Kis class ke kaunse exam ki date sheet bani hai
+app.get("/api/datesheet/classes", async (req, res) => {
+    try {
+        const classes = (await loadDateSheets("All")).map(c => ({
+            className: c.className,
+            exams: DATE_SHEET_EXAMS.filter(e => c.cards.some(card => card.exam === e))
+        }));
+        res.json({ success: true, exams: DATE_SHEET_EXAMS, classes });
+    } catch (error) {
+        dateSheetError(res, error);
+    }
+});
+
+// Website: fetch + token
+app.get("/api/datesheet/download", async (req, res) => {
+    try {
+        await sendDateSheetPdf(res, String(req.query.className || "All").trim());
+    } catch (error) {
+        dateSheetError(res, error);
+    }
+});
+
+// Mobile app: chhota link jo phone ke browser me khul ke PDF download kare
+app.post("/api/datesheet/download-link", async (req, res) => {
+    try {
+        const className = String(req.body.className || "All").trim().slice(0, 60);
+        const token = createDownloadToken({ kind: "datesheet", className });
+        res.json({ success: true, path: "/files/datesheet?t=" + encodeURIComponent(token) });
+    } catch (error) {
+        dateSheetError(res, error);
+    }
+});
+
+app.get("/files/datesheet", async (req, res) => {
+    try {
+        const info = verifyToken(String(req.query.t || ""));
+        if (!info || info.role !== "download" || info.kind !== "datesheet") {
+            return res.status(401).send("This download link has expired. Please tap Download again in the app.");
+        }
+        await sendDateSheetPdf(res, info.className);
+    } catch (error) {
+        dateSheetError(res, error);
     }
 });
 
