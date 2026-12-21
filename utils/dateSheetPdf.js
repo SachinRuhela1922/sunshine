@@ -68,7 +68,7 @@ function drawExam(doc, card, x, y, w, maxH) {
     });
 
     doc.rect(x, y, w, titleH).fill(RED);
-    fitText(doc, card.exam.toUpperCase(), x + 4, y + 5, w - 8, "Helvetica-Bold", 10, "#ffffff", "center");
+    fitText(doc, card.exam.toUpperCase() + (card.roomNo ? `  -  ROOM ${String(card.roomNo).toUpperCase()}` : ""), x + 4, y + 5, w - 8, "Helvetica-Bold", 10, "#ffffff", "center");
 
     let cy = y + titleH;
     doc.rect(x, cy, w, headH).fill("#f3e3e3");

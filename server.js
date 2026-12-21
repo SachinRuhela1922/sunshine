@@ -4390,7 +4390,8 @@ app.get("/api/admitcard/download", async (req, res) => {
             "Subject",
             "Exam Date",
             "Exam Day",
-            "Exam Time"
+            "Exam Time",
+            "Room No"
         ].join(",") + "\n";
 
         students.forEach(student => {
@@ -4412,7 +4413,8 @@ app.get("/api/admitcard/download", async (req, res) => {
                     subject.subject || "",
                     subject.date || "",
                     subject.day || "",
-                    formatTimeRange(subject)
+                    formatTimeRange(subject),
+                    admitCard.roomNo || ""
                 ];
 
                 csv += row
@@ -4479,6 +4481,7 @@ app.get("/api/admitcard", async (req, res) => {
 app.post("/api/admitcard", async (req, res) => {
     try {
         const { exam, className, subjects } = req.body;
+        const roomNo = String(req.body.roomNo || "").trim().slice(0, 20);
 
         if (!exam || !className || !Array.isArray(subjects) || subjects.length === 0) {
             return res.status(400).json({
@@ -4544,6 +4547,7 @@ app.post("/api/admitcard", async (req, res) => {
             {
                 exam: exam,
                 className: className,
+                roomNo: roomNo,
                 subjects: cleanSubjects
             },
             {

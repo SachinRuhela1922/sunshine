@@ -14,6 +14,14 @@ const admitCardSchema = new mongoose.Schema(
             required: true
         },
 
+        // OPTIONAL. Room number for this class's exam (shown on every admit card)
+        roomNo: {
+            type: String,
+            default: "",
+            trim: true,
+            maxlength: 20
+        },
+
         subjects: [
             {
                 subject: {
