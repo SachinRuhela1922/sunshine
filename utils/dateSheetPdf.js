@@ -87,7 +87,7 @@ function drawExam(doc, card, x, y, w, maxH) {
         if (holiday) doc.rect(c[2].x, cy, x + w - c[2].x, rowH).fill(HOLIDAY_BG);
 
         fitText(doc, formatDate(r.date), c[0].x + 3, ty, c[0].w - 5, "Helvetica-Bold", font, DARK);
-        fitText(doc, String(r.day || "").slice(0, 3).toUpperCase(), c[1].x + 3, ty, c[1].w - 5, "Helvetica", font, DARK);
+        fitText(doc, String(r.day || "").slice(0, 3).toUpperCase(), c[1].x + 3, ty, c[1].w - 5, "Helvetica-Bold", font, DARK);
 
         if (holiday) {
             fitText(doc, String(r.subject).toUpperCase(), c[2].x + 3, ty, x + w - c[2].x - 6, "Helvetica-Bold", font, RED, "center");
@@ -95,7 +95,7 @@ function drawExam(doc, card, x, y, w, maxH) {
             fitText(doc, String(r.subject || ""), c[2].x + 3, ty, c[2].w - 5, "Helvetica-Bold", font, DARK);
             if (hasTime) {
                 const t = r.startTime && r.endTime ? `${time12h(r.startTime)} - ${time12h(r.endTime)}` : "-";
-                fitText(doc, t, c[3].x + 3, ty, c[3].w - 5, "Helvetica", font, DARK);
+                fitText(doc, t, c[3].x + 3, ty, c[3].w - 5, "Helvetica-Bold", font, DARK);
             }
         }
 
@@ -126,7 +126,7 @@ function writeDateSheetPdf(out, classes, now = new Date()) {
         const full = W - margin * 2;
 
         fitText(doc, "SUN SHINE JUNIOR HIGH SCHOOL", margin, 22, full, "Helvetica-Bold", 21, RED, "center");
-        fitText(doc, "Mohalla Garhi Nai Abadi, Partapur Road, Pilkhuwa, Hapur (U.P.) - 245304", margin, 47, full, "Helvetica", 8.5, DARK, "center");
+        fitText(doc, "Mohalla Garhi Nai Abadi, Partapur Road, Pilkhuwa, Hapur (U.P.) - 245304", margin, 47, full, "Helvetica-Bold", 8.5, DARK, "center");
         fitText(doc, `DATE SHEET  -  ${classTitle(className).toUpperCase()}  -  SESSION ${sessionLabel(now)}`, margin, 62, full, "Helvetica-Bold", 13, DARK, "center");
         doc.moveTo(margin, 82).lineTo(W - margin, 82).lineWidth(1).strokeColor(RED).stroke();
 
@@ -149,7 +149,7 @@ function writeDateSheetPdf(out, classes, now = new Date()) {
         });
 
         if (missing.length) {
-            fitText(doc, `Date sheet not created yet: ${missing.join(", ")}`, margin, H - 56, full, "Helvetica-Oblique", 7.5, MUTED, "center");
+            fitText(doc, `Date sheet not created yet: ${missing.join(", ")}`, margin, H - 56, full, "Helvetica-BoldOblique", 7.5, MUTED, "center");
         }
 
         const sigY = H - 28;
