@@ -4394,7 +4394,13 @@ app.get("/api/admitcard/download", async (req, res) => {
             "Room No"
         ].join(",") + "\n";
 
+        const roomByStudent = new Map(
+            (admitCard.studentRooms || []).map(r => [String(r.studentId), r.roomNo])
+        );
+
         students.forEach(student => {
+
+            const studentRoom = roomByStudent.get(String(student.studentId)) || admitCard.roomNo || "";
 
             admitCard.subjects.forEach(subject => {
 
@@ -4414,7 +4420,7 @@ app.get("/api/admitcard/download", async (req, res) => {
                     subject.date || "",
                     subject.day || "",
                     formatTimeRange(subject),
-                    admitCard.roomNo || ""
+                    studentRoom
                 ];
 
                 csv += row
@@ -4443,6 +4449,34 @@ app.get("/api/admitcard/download", async (req, res) => {
             success: false,
             message: error.message
         });
+    }
+});
+
+// Ek student ka room set/clear karo (exam + class ke admit card me)
+app.post("/api/admitcard/room", async (req, res) => {
+    try {
+        const { exam, className } = req.body;
+        const studentId = String(req.body.studentId || "").trim();
+        const roomNo = String(req.body.roomNo || "").trim().slice(0, 20);
+
+        if (!exam || !className || !studentId) {
+            return res.status(400).json({ success: false, message: "Exam, class and student are required" });
+        }
+
+        const admitCard = await AdmitCard.findOne({ exam, className });
+        if (!admitCard) {
+            return res.status(404).json({ success: false, message: "Admit card not created yet" });
+        }
+
+        const list = (admitCard.studentRooms || []).filter(r => String(r.studentId) !== studentId);
+        if (roomNo) list.push({ studentId, roomNo });
+        admitCard.studentRooms = list;
+        await admitCard.save();
+
+        res.json({ success: true, roomNo });
+    } catch (error) {
+        console.error("Admit card room save error:", error);
+        res.status(500).json({ success: false, message: "Failed to save room" });
     }
 });
 

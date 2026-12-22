@@ -22,6 +22,15 @@ const admitCardSchema = new mongoose.Schema(
             maxlength: 20
         },
 
+        // Har student ka apna room (studentId -> roomNo). Na ho to upar wala roomNo (common) use hota hai.
+        studentRooms: [
+            {
+                _id: false,
+                studentId: { type: String, required: true },
+                roomNo: { type: String, default: "", trim: true, maxlength: 20 }
+            }
+        ],
+
         subjects: [
             {
                 subject: {
