@@ -19,6 +19,7 @@ const Class = require("./models/Class");
 const Syllabus = require("./models/Syllabus");
 const PromotionRecord = require("./models/PromotionRecord");
 const PaperSubmission = require("./models/PaperSubmission");
+const ExamTeacherPlan = require("./models/ExamTeacherPlan");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
 const PDFDocument = require("pdfkit");
@@ -3970,6 +3971,121 @@ async function setExamMarksLock(req, res, lock) {
 
 app.post("/api/exam-marks/:id/unlock", (req, res) => setExamMarksLock(req, res, false));
 app.post("/api/exam-marks/:id/lock", (req, res) => setExamMarksLock(req, res, true));
+
+// ==========================================
+// EXAM TEACHER DUTY PLAN
+// ==========================================
+
+app.get("/api/exam-teacher-plan", async (req, res) => {
+    try {
+        const exam = String(req.query.exam || "").trim();
+        if (exam) {
+            const plan = await ExamTeacherPlan.findOne({ exam }).lean();
+            return res.json({
+                success: true,
+                data: plan || { exam, duties: [] }
+            });
+        }
+        const plans = await ExamTeacherPlan.find().sort({ updatedAt: -1 }).lean();
+        res.json({ success: true, plans });
+    } catch (error) {
+        console.error("Get exam teacher plan error:", error);
+        res.status(500).json({
+            success: false,
+            message: "Failed to load teacher duty plan."
+        });
+    }
+});
+
+app.post("/api/exam-teacher-plan", async (req, res) => {
+    try {
+        const exam = String(req.body.exam || "").trim();
+        const duties = req.body.duties;
+
+        if (!exam || !Array.isArray(duties)) {
+            return res.status(400).json({
+                success: false,
+                message: "Exam and duties list are required."
+            });
+        }
+
+        const timeRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+        const cleanDuties = [];
+
+        for (let i = 0; i < duties.length; i++) {
+            const d = duties[i] || {};
+            const rowNum = i + 1;
+            const teacherName = String(d.teacherName || "").trim();
+            const subject = String(d.subject || "").trim();
+            const className = String(d.className || "").trim();
+            const roomNo = String(d.roomNo || "").trim();
+            const date = String(d.date || "").trim();
+            const day = String(d.day || "").trim();
+            const startTime = String(d.startTime || "").trim();
+            const endTime = String(d.endTime || "").trim();
+
+            if (!teacherName || !subject || !roomNo || !date || !day) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Teacher, subject, room no, date and day are required (Row ${rowNum}).`
+                });
+            }
+
+            if ((startTime && !endTime) || (!startTime && endTime)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Fill both start and end time, or leave both empty (Row ${rowNum}).`
+                });
+            }
+
+            if (startTime && endTime) {
+                if (!timeRegex.test(startTime) || !timeRegex.test(endTime)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Invalid time format (Row ${rowNum}).`
+                    });
+                }
+                if (endTime <= startTime) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `End time must be after start time (Row ${rowNum}).`
+                    });
+                }
+            }
+
+            cleanDuties.push({
+                teacherMongoId: d.teacherMongoId || undefined,
+                teacherId: String(d.teacherId || "").trim(),
+                teacherName,
+                subject,
+                className,
+                roomNo,
+                date,
+                day,
+                startTime,
+                endTime
+            });
+        }
+
+        const plan = await ExamTeacherPlan.findOneAndUpdate(
+            { exam },
+            { exam, duties: cleanDuties },
+            { new: true, upsert: true, runValidators: true }
+        );
+
+        res.json({
+            success: true,
+            message: "Teacher duty plan saved successfully.",
+            data: plan
+        });
+    } catch (error) {
+        console.error("Save exam teacher plan error:", error);
+        res.status(500).json({
+            success: false,
+            message: "Failed to save teacher duty plan."
+        });
+    }
+});
 
 // ==========================================
 // UPDATE EXAM MARKS BY ID
